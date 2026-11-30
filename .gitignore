@@ -5,3 +5,6 @@ agents/.env.agent
 agents/.env.*
 proxy/certs/
 proxy/logs/
+
+frontend/.env.development
+frontend/.env.production
