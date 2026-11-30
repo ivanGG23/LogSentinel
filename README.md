@@ -133,7 +133,47 @@ python3 agents/ssh_agent.py /var/log/auth.log --follow
 
 No hace falta `SSL_CERT_FILE`: el certificado lo emite una autoridad pública.
 
-Nota: Railway ejecuta contenedores, así que el servicio no tiene `sshd` ni logs del sistema; los eventos llegan de los agentes que corren en otras máquinas. La instancia usa el plan de prueba de Railway y se detiene si se agota el crédito.
+Nota: Railway ejecuta contenedores, así que el servicio no tiene `sshd` ni logs del sistema; los eventos llegan de los agentes que corren en otras máquinas. Por eso, para generar ataques reales contra un `sshd` y un nginx de verdad, se complementó este despliegue con una VM en AWS (ver siguiente sección). La instancia de Railway usa el plan de prueba y se detiene si se agota el crédito.
+
+## Ataques reales desde una VM en AWS (EC2)
+
+Para comprobar la detección contra tráfico real (no simulado), se levantó una instancia EC2
+(Ubuntu Server 24.04 LTS, AWS Academy Learner Lab, VPC por defecto, IP elástica fija) con
+`sshd` y nginx reales. Los agentes corren ahí mismo como servicios de `systemd` (se reinician
+solos si fallan) leyendo los logs reales con `--follow`, y envían los eventos a la misma API
+pública de Railway:
+
+```
+VM EC2 (Ubuntu, IP elástica)
+ /var/log/auth.log ──ssh_agent.py (systemd, --follow)───┐
+ /var/log/nginx/access.log ──nginx_agent.py (systemd)───┤──X-API-Key──► API en Railway
+                                                         ▼
+                                              laptop del atacante (ataques reales)
+```
+
+Se creó un usuario de prueba (`victima`) con contraseña y `PasswordAuthentication yes`
+únicamente para poder generar logins fallidos reales; la configuración por defecto de la
+imagen solo permite llave SSH, que no deja registro de `Failed password`.
+
+Las 9 reglas se dispararon con ataques reales lanzados desde fuera de la VM:
+
+| Regla | Severidad | Técnica | Cómo se generó |
+|---|---|---|---|
+| `brute_force` | alta | T1110 | 5 logins fallidos seguidos contra el mismo usuario (`ssh ... -o NumberOfPasswordPrompts=5`) |
+| `password_spraying` | alta | T1110.003 | 1 intento fallido contra 4 usuarios distintos en menos de 600 s |
+| `compromised_login` | crítica | T1078 | 5 fallos y, antes de 600 s, un login con la contraseña correcta |
+| `scan_404` | media | T1595.003 | 12 peticiones a rutas inexistentes (`curl` en bucle) en menos de 60 s |
+| `sensitive_paths` | alta | T1595 | La misma ráfaga anterior incluye rutas típicas de administración (`/administrator`, `/phpmyadmin/`, `/wp-login.php`) |
+| `sqli` | media | T1190 | Un `GET` con patrón de inyección SQL en la query string |
+| `xss` | baja | T1190 | Un `GET` con un `<script>` en la query string |
+| `path_traversal` | media | T1190 | Un `GET` con `../../../etc/passwd` en la query string |
+| `coordinated_attack` | crítica | correlación | Se disparó sola: la misma IP generó alertas en 2 fuentes (ssh y nginx) en 30 min |
+
+Un hallazgo real durante la prueba: `rsyslog` comprime líneas idénticas consecutivas en un
+resumen `message repeated N times: [...]`, así que varios intentos fallidos seguidos con la
+misma línea de log pueden perderse si no se desactiva (`$RepeatedMsgReduction off` en
+`/etc/rsyslog.conf`). Es una diferencia real entre logs de laboratorio (limpios) y logs de
+producción, y se corrigió antes de repetir las pruebas.
 
 ## API
 
@@ -146,7 +186,7 @@ Nota: Railway ejecuta contenedores, así que el servicio no tiene `sshd` ni logs
 | `PATCH /alerts/{id}` | `Bearer` JWT | Cambia el estado de una alerta |
 | `GET /stats` | `Bearer` JWT | Eventos recibidos agrupados por fuente (`ssh`, `web`, `nginx`) |
 
-Documentación interactiva: <https://localhost:8444/docs>.
+Documentación interactiva: <https://localhost:8444/docs> (con el servicio ejecutandose en local).
 
 ## Seguridad aplicada
 
@@ -173,10 +213,14 @@ Evidencia en `docs/seguridad/`:
 - **Solo detecta:** no bloquea ni responde a los ataques.
 - **Rate limiting en memoria:** se reinicia con la API y no se comparte entre varias instancias.
 - **IP del cliente:** con Podman/NAT local, todos los clientes se ven como una IP interna `10.89.x.x`.
-  El proxy y `--proxy-headers` están preparados para obtener la IP real en un despliegue real.
+  El proxy y `--proxy-headers` están preparados para obtener la IP real, y ya se comprobó con
+  tráfico externo real en Railway y en la VM de AWS (sección anterior).
+- **Usuario de prueba con contraseña (`victima`) en la VM de AWS:** solo existe para poder
+  generar logins fallidos reales en la demo; en un despliegue real, SSH debería aceptar
+  únicamente autenticación por llave.
 - **Certificado autofirmado:** solo para pruebas locales; en producción usar una CA y subir el `max-age` de HSTS.
 - **ZAP sin autenticación:** los endpoints protegidos respondieron 401, así que su lógica interna no fue ejercitada.
-- **Puerto 5433 de la base de datos** publicado solo en `127.0.0.1` para usar un cliente como DBeaver; quítalo en un despliegue.
+- **Puerto 5433 de la base de datos** publicado solo en `127.0.0.1` para usar un cliente como DBeaver.
 
 ## Estructura
 

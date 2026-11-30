@@ -48,7 +48,7 @@ def health():
     return {"status": "ok"}
 
 
-# ---------- Eventos (agentes, con API key) ----------
+# ---------- Eventos ----------
 
 @app.post("/events", status_code=201)
 def create_event(

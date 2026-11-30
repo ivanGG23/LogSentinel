@@ -66,13 +66,18 @@ def send(event, api_url, api_key):
     req = urllib.request.Request(
         f"{api_url}/events", data=data, method="POST",
         headers={"Content-Type": "application/json", "X-API-Key": api_key})
-    try:
-        with urllib.request.urlopen(req, timeout=10) as resp:  # nosec B310 - API_URL la define el operador
-            return resp.status
-    except urllib.error.HTTPError as e:
-        return e.code
-    except urllib.error.URLError:
-        return None
+    for intento in range(3):
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:  # nosec B310 - API_URL la define el operador
+                return resp.status
+        except urllib.error.HTTPError as e:
+            if e.code not in (502, 503, 504) or intento == 2:
+                return e.code
+        except (urllib.error.URLError, TimeoutError, OSError):
+            if intento == 2:
+                return None
+        time.sleep(2 * (intento + 1))  # espera 2 s y luego 4 s antes de reintentar
+    return None
 
 
 def follow(f):
