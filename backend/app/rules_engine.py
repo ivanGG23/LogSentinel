@@ -107,28 +107,43 @@ def _injection_severity(rule: Rule, code: int | None) -> str:
 
 
 def _create_alert(db: Session, rule: Rule, ip, ts, description, severity=None) -> None:
-    """Crea la alerta salvo que ya exista una igual dentro de la misma ventana."""
-    since = ts - timedelta(seconds=rule.window_seconds)
-    exists = db.scalar(
-        select(Alert.id)
-        .where(Alert.rule == rule.name, Alert.src_ip == ip, Alert.event_time >= since)
-        .limit(1)
-    )
-    if exists is None:
-        db.add(Alert(rule=rule.name, severity=severity or rule.severity, src_ip=ip,
-                     mitre=rule.mitre, description=description, event_time=ts))
-        db.commit()
+    """Crea siempre la alerta.
+
+    No se descarta por haber otra igual en la ventana: así el sistema no se queda ciego
+    mientras el atacante sigue. Las reglas de umbral evitan inundar el dashboard contando
+    solo los eventos posteriores a su última alerta (ver _since); las reglas por petición
+    generan una alerta por cada evento que coincide.
+    """
+    db.add(Alert(rule=rule.name, severity=severity or rule.severity, src_ip=ip,
+                 mitre=rule.mitre, description=description, event_time=ts))
+    db.commit()
+
+
+def _since(db: Session, rule: Rule, ip, ts):
+    """Inicio del conteo: el de la ventana o la última alerta de esta regla e IP (lo más reciente).
+
+    Así, un ataque que continúa vuelve a alertar cada vez que acumula otro umbral de eventos.
+    """
+    start = ts - timedelta(seconds=rule.window_seconds)
+    last = db.scalar(select(func.max(Alert.event_time))
+                     .where(Alert.rule == rule.name, Alert.src_ip == ip))
+    if last is not None:
+        if last.tzinfo is None and start.tzinfo is not None:
+            last = last.replace(tzinfo=start.tzinfo)
+        if last > start:
+            return last
+    return start
 
 
 # ---------- Reglas de login (SSH y web) ----------
 
-def _failed_logins(ip, ts, window_seconds):
-    """Condiciones: logins fallidos de esa IP en la ventana que termina en ts."""
+def _failed_logins(ip, ts, since):
+    """Condiciones: logins fallidos de esa IP posteriores a `since` y hasta ts."""
     return (
         Event.src_ip == ip,
         Event.event_type == "login",
         Event.status == "fail",
-        Event.timestamp > ts - timedelta(seconds=window_seconds),
+        Event.timestamp > since,
         Event.timestamp <= ts,
     )
 
@@ -140,7 +155,7 @@ def _evaluate_login(db: Session, event: Event, rules: dict) -> None:
         rule = rules.get("brute_force")
         if rule:
             n = db.scalar(select(func.count()).select_from(Event)
-                          .where(*_failed_logins(ip, ts, rule.window_seconds)))
+                          .where(*_failed_logins(ip, ts, _since(db, rule, ip, ts))))
             if n >= rule.threshold:
                 _create_alert(db, rule, ip, ts,
                               f"{n} intentos fallidos desde {ip} en {rule.window_seconds} s")
@@ -148,7 +163,7 @@ def _evaluate_login(db: Session, event: Event, rules: dict) -> None:
         rule = rules.get("password_spraying")
         if rule:
             n = db.scalar(select(func.count(func.distinct(Event.username)))
-                          .where(*_failed_logins(ip, ts, rule.window_seconds)))
+                          .where(*_failed_logins(ip, ts, _since(db, rule, ip, ts))))
             if n >= rule.threshold:
                 _create_alert(db, rule, ip, ts,
                               f"{ip} probó {n} usuarios distintos en {rule.window_seconds} s")
@@ -157,7 +172,8 @@ def _evaluate_login(db: Session, event: Event, rules: dict) -> None:
         rule = rules.get("compromised_login")
         if rule:
             n = db.scalar(select(func.count()).select_from(Event)
-                          .where(*_failed_logins(ip, ts, rule.window_seconds)))
+                          .where(*_failed_logins(
+                              ip, ts, ts - timedelta(seconds=rule.window_seconds))))
             if n >= rule.threshold:
                 _create_alert(db, rule, ip, ts,
                               f"Login exitoso de '{_clean(event.username or '', 100)}' "
@@ -176,7 +192,7 @@ def _evaluate_http(db: Session, event: Event, rules: dict) -> None:
             select(func.count()).select_from(Event).where(
                 Event.src_ip == ip, Event.event_type == "http_request",
                 Event.http_status == 404,
-                Event.timestamp > ts - timedelta(seconds=rule.window_seconds),
+                Event.timestamp > _since(db, rule, ip, ts),
                 Event.timestamp <= ts))
         if n >= rule.threshold:
             _create_alert(db, rule, ip, ts,
@@ -189,7 +205,7 @@ def _evaluate_http(db: Session, event: Event, rules: dict) -> None:
             select(Event.path).where(
                 Event.src_ip == ip, Event.event_type == "http_request",
                 Event.path.is_not(None),
-                Event.timestamp > ts - timedelta(seconds=rule.window_seconds),
+                Event.timestamp > _since(db, rule, ip, ts),
                 Event.timestamp <= ts))
         hits = {_decode(p).split("?")[0].lower() for p in paths if _is_sensitive(p)}
         if len(hits) >= rule.threshold:
@@ -210,6 +226,7 @@ def _evaluate_http(db: Session, event: Event, rules: dict) -> None:
 
 # ---------- Correlación entre fuentes ----------
 
+COORDINATED_COOLDOWN = 60  # segundos entre alertas coordinated_attack de una misma IP
 LOGIN_RULES = {"brute_force", "password_spraying", "compromised_login"}
 WEB_RULES = {"scan_404", "sensitive_paths", "sqli", "xss", "path_traversal"}
 
@@ -232,6 +249,22 @@ def _evaluate_correlation(db: Session, event: Event, rules: dict) -> None:
         select(Alert.rule).where(
             Alert.src_ip == ip, Alert.event_time >= since,
             Alert.rule != rule.name).distinct()))
+
+    # Es una alerta resumen: se repite si hubo alertas nuevas de otras reglas desde la
+    # última coordinada, pero como máximo una vez por COORDINATED_COOLDOWN segundos para no
+    # duplicar cada alerta individual (esas siempre se generan).
+    last = db.scalar(select(func.max(Alert.event_time))
+                     .where(Alert.rule == rule.name, Alert.src_ip == ip))
+    if last is not None:
+        if last.tzinfo is None and ts.tzinfo is not None:
+            last = last.replace(tzinfo=ts.tzinfo)
+        if ts - last < timedelta(seconds=COORDINATED_COOLDOWN):
+            return
+        newer = db.scalar(select(Alert.id).where(
+            Alert.src_ip == ip, Alert.rule != rule.name,
+            Alert.event_time > last).limit(1))
+        if newer is None:
+            return
 
     sources = set()
     if fired & LOGIN_RULES:
