@@ -15,7 +15,7 @@ dashboard. **Detecta, no bloquea.**
 ```
 
 - **API (FastAPI):** recibe eventos, los normaliza, aplica reglas y expone las alertas.
-- **Motor de reglas:** ventanas deslizantes por tiempo del evento, deduplicación por regla e IP,
+- **Motor de reglas:** ventanas deslizantes por tiempo del evento, sin dejar al sistema ciego ante ataques repetidos (cada petición maliciosa genera su alerta y las reglas de umbral vuelven a alertar cada N eventos nuevos),
   etiquetas MITRE ATT&CK y una regla de correlación entre fuentes.
 - **Dashboard (React + TypeScript):** alertas con filtros, gráficas (por regla, por tiempo y eventos por fuente), aviso flotante para alertas críticas nuevas y actualización cada 5 s.
 - **Proxy (nginx):** termina TLS 1.2/1.3 y agrega cabeceras de seguridad. La API no está expuesta
