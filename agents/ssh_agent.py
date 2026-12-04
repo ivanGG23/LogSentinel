@@ -9,6 +9,8 @@ import urllib.error
 import urllib.request
 from datetime import datetime, timedelta
 
+from common import read_lines
+
 MONTHS = {m: i for i, m in enumerate(
     ["Jan", "Feb", "Mar", "Apr", "May", "Jun",
      "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"], 1)}
@@ -80,16 +82,6 @@ def send(event, api_url, api_key):
     return None
 
 
-def follow(f):
-    """Lee lo que ya existe y luego espera líneas nuevas (como tail -f)."""
-    while True:
-        line = f.readline()
-        if line:
-            yield line
-        else:
-            time.sleep(1)
-
-
 def main():
     parser = argparse.ArgumentParser(description="Agente SSH de LogSentinel")
     parser.add_argument("logfile", help="ruta del auth.log")
@@ -106,20 +98,17 @@ def main():
 
     sent = failed = ignored = 0
     try:
-        with open(args.logfile, encoding="utf-8", errors="replace") as f:
-            if args.follow and not args.from_start:
-                f.seek(0, os.SEEK_END)  # saltar lo que ya existe
-            for line in (follow(f) if args.follow else f):
-                event = parse_line(line)
-                if event is None:
-                    ignored += 1
-                    continue
-                status = send(event, api_url, api_key)
-                if status == 201:
-                    sent += 1
-                else:
-                    failed += 1
-                    print(f"Error {status} con la línea: {line.strip()[:80]}")
+        for line in read_lines(args.logfile, args.follow, args.from_start):
+            event = parse_line(line)
+            if event is None:
+                ignored += 1
+                continue
+            status = send(event, api_url, api_key)
+            if status == 201:
+                sent += 1
+            else:
+                failed += 1
+                print(f"Error {status} con la línea: {line.strip()[:80]}", flush=True)
     except KeyboardInterrupt:
         print("\nAgente detenido.")
     print(f"Enviados: {sent} | Con error: {failed} | Ignorados: {ignored}")
